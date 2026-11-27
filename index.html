@@ -371,7 +371,7 @@
             <!-- Footer Status & Version -->
             <div class="flex items-center justify-between text-[10px] text-slate-400 pt-0.5">
                 <span id="wake-lock-indicator">WakeLock: 待機中 / GPS: 0 pt</span>
-                <span class="font-mono text-slate-400">v2026.11.20.1915</span>
+                <span class="font-mono text-slate-400">v2026.11.27.1341</span>
             </div>
         </div>
     </div>
@@ -472,7 +472,7 @@
     </div>
 
     <script>
-        const APP_VERSION = 'v2026.11.20.1915';
+        const APP_VERSION = 'v2026.11.27.1341';
 
         // Global State
         let map = null;
@@ -1125,12 +1125,18 @@
 
                     if (extractedPoints.length === 0 && videoBlob) {
                         const vBuf = await videoBlob.arrayBuffer();
-                        extractedPoints = await extractCammSamplesFromMp4Buffer(vBuf);
+                        const res = await extractCammSamplesFromMp4Buffer(vBuf);
+                        extractedPoints = res.points;
                     }
                 } else {
                     videoBlob = file;
                     const arrayBuf = await file.arrayBuffer();
-                    extractedPoints = await extractCammSamplesFromMp4Buffer(arrayBuf);
+                    const res = await extractCammSamplesFromMp4Buffer(arrayBuf);
+                    extractedPoints = res.points;
+                    if (extractedPoints.length === 0 && res.diagnostic) {
+                        activateCammPlaybackSession(file.name, videoBlob, [], res.diagnostic);
+                        return;
+                    }
                 }
 
                 if (!videoBlob) {
@@ -1242,82 +1248,114 @@
         }
 
         function decodeCammSamplePayload(view, byteOffset, byteLength, fallbackTimestampMs) {
-            if (!view || byteLength < 26) return null;
-            const packetType = view.getUint16(byteOffset + 0, true);
+            if (!view || byteLength < 22) return null;
 
-            // CAMM Type 5 (Standard GPS: uint16 type=5, float64 lat, float64 lng, float64 ele, [float32 speed, float32 heading])
-            if (packetType === 5 && byteLength >= 26) {
-                const lat = view.getFloat64(byteOffset + 2, true);
-                const lng = view.getFloat64(byteOffset + 10, true);
-                const ele = view.getFloat64(byteOffset + 18, true);
-                const speed = byteLength >= 30 ? view.getFloat32(byteOffset + 26, true) : 0;
-                const heading = byteLength >= 34 ? view.getFloat32(byteOffset + 30, true) : 0;
+            // Check both direct offset (0) and length-prefixed offsets (+2, +4)
+            const candidateOffsets = [0, 2, 4];
+            for (const rel of candidateOffsets) {
+                const off = byteOffset + rel;
+                const rem = byteLength - rel;
+                if (rem < 22) continue;
 
-                if (
-                    Number.isFinite(lat) && Number.isFinite(lng) &&
-                    Math.abs(lat) <= 90 && Math.abs(lng) <= 180 &&
-                    !(Math.abs(lat) < 1e-6 && Math.abs(lng) < 1e-6)
-                ) {
-                    return {
-                        lat,
-                        lng,
-                        ele: Number.isFinite(ele) ? ele : 0,
-                        speed: Number.isFinite(speed) ? speed : 0,
-                        heading: Number.isFinite(heading) ? heading : 0,
-                        timestampOffsetMs: fallbackTimestampMs
-                    };
+                const packetType = view.getUint16(off, true);
+
+                // CAMM Type 5 (Standard GPS: uint16 type=5, float64 lat, float64 lng, float64 ele, [float32 speed, float32 heading])
+                if (packetType === 5 && rem >= 26) {
+                    const lat = view.getFloat64(off + 2, true);
+                    const lng = view.getFloat64(off + 10, true);
+                    const ele = view.getFloat64(off + 18, true);
+                    const speed = rem >= 30 ? view.getFloat32(off + 26, true) : 0;
+                    const heading = rem >= 34 ? view.getFloat32(off + 30, true) : 0;
+
+                    if (isValidGpsCoord(lat, lng)) {
+                        return {
+                            lat,
+                            lng,
+                            ele: Number.isFinite(ele) ? ele : 0,
+                            speed: Number.isFinite(speed) ? speed : 0,
+                            heading: Number.isFinite(heading) ? heading : 0,
+                            timestampOffsetMs: fallbackTimestampMs
+                        };
+                    }
                 }
-            }
 
-            // CAMM Type 6 (Google Street View Extended GPS: uint16 type=6, float64 time_gps_epoch, int32 gps_fix_type, float64 lat, float64 lng, float32 alt, ...)
-            if (packetType === 6 && byteLength >= 34) {
-                const gpsEpochSec = view.getFloat64(byteOffset + 2, true);
-                const lat = view.getFloat64(byteOffset + 14, true);
-                const lng = view.getFloat64(byteOffset + 22, true);
-                const ele = byteLength >= 34 ? view.getFloat32(byteOffset + 30, true) : 0;
-                const vNorth = byteLength >= 46 ? view.getFloat32(byteOffset + 42, true) : 0;
-                const vEast = byteLength >= 50 ? view.getFloat32(byteOffset + 46, true) : 0;
-                const speed = Math.hypot(Number.isFinite(vNorth) ? vNorth : 0, Number.isFinite(vEast) ? vEast : 0);
+                // CAMM Type 6 (Google Street View Extended GPS: uint16 type=6, float64 time_gps_epoch, int32 gps_fix_type, float64 lat, float64 lng, float32 alt, ...)
+                if (packetType === 6 && rem >= 30) {
+                    const gpsEpochSec = view.getFloat64(off + 2, true);
+                    const lat = view.getFloat64(off + 14, true);
+                    const lng = view.getFloat64(off + 22, true);
+                    const ele = rem >= 34 ? view.getFloat32(off + 30, true) : 0;
+                    const vNorth = rem >= 46 ? view.getFloat32(off + 42, true) : 0;
+                    const vEast = rem >= 50 ? view.getFloat32(off + 46, true) : 0;
+                    const speed = Math.hypot(Number.isFinite(vNorth) ? vNorth : 0, Number.isFinite(vEast) ? vEast : 0);
 
-                if (
-                    Number.isFinite(lat) && Number.isFinite(lng) &&
-                    Math.abs(lat) <= 90 && Math.abs(lng) <= 180 &&
-                    !(Math.abs(lat) < 1e-6 && Math.abs(lng) < 1e-6)
-                ) {
-                    return {
-                        lat,
-                        lng,
-                        ele: Number.isFinite(ele) ? ele : 0,
-                        speed,
-                        heading: 0,
-                        timestampOffsetMs: fallbackTimestampMs,
-                        _gpsEpochSec: Number.isFinite(gpsEpochSec) ? gpsEpochSec : null
-                    };
+                    if (isValidGpsCoord(lat, lng)) {
+                        return {
+                            lat,
+                            lng,
+                            ele: Number.isFinite(ele) ? ele : 0,
+                            speed,
+                            heading: 0,
+                            timestampOffsetMs: fallbackTimestampMs,
+                            _gpsEpochSec: Number.isFinite(gpsEpochSec) ? gpsEpochSec : null
+                        };
+                    }
+                }
+
+                // CAMM Type 7 / Extended fixed-point or float64 GPS variants
+                if (packetType === 7 && rem >= 22) {
+                    // Variant A: float64 lat/lng at +2/+10
+                    const latF64 = view.getFloat64(off + 2, true);
+                    const lngF64 = view.getFloat64(off + 10, true);
+                    if (isValidGpsCoord(latF64, lngF64)) {
+                        const ele = rem >= 26 ? view.getFloat64(off + 18, true) : 0;
+                        return {
+                            lat: latF64,
+                            lng: lngF64,
+                            ele: Number.isFinite(ele) ? ele : 0,
+                            speed: 0,
+                            heading: 0,
+                            timestampOffsetMs: fallbackTimestampMs
+                        };
+                    }
+                    // Variant B: int32 (1e7 scaled) lat/lng after timestamp
+                    if (rem >= 18) {
+                        const latI32 = view.getInt32(off + 10, true) / 1e7;
+                        const lngI32 = view.getInt32(off + 14, true) / 1e7;
+                        if (isValidGpsCoord(latI32, lngI32)) {
+                            const ele = rem >= 22 ? view.getInt32(off + 18, true) / 1000 : 0;
+                            return {
+                                lat: latI32,
+                                lng: lngI32,
+                                ele: Number.isFinite(ele) ? ele : 0,
+                                speed: 0,
+                                heading: 0,
+                                timestampOffsetMs: fallbackTimestampMs
+                            };
+                        }
+                    }
                 }
             }
 
             return null;
         }
 
+        function isValidGpsCoord(lat, lng) {
+            return (
+                Number.isFinite(lat) && Number.isFinite(lng) &&
+                Math.abs(lat) <= 90 && Math.abs(lng) <= 180 &&
+                !(Math.abs(lat) < 1e-5 && Math.abs(lng) < 1e-5)
+            );
+        }
+
         function scanRawIsoBmffForCammPackets(arrayBuffer) {
-            // Fallback binary parser that reads stts/stsz/stco/co64 sample tables directly if MP4Box misses non-standard meta tracks
+            // Direct ISO BMFF parser scanning all meta/unknown tracks for CAMM samples (even if stsd codec name differs)
             try {
                 const view = new DataView(arrayBuffer);
                 const bytes = new Uint8Array(arrayBuffer);
                 const len = arrayBuffer.byteLength;
                 const decoder = new TextDecoder();
 
-                // Locate 'camm' sample entry inside stsd to confirm track presence and extract sample sizes/offsets
-                let cammFound = false;
-                for (let i = 0; i < len - 8; i++) {
-                    if (bytes[i] === 0x63 && bytes[i + 1] === 0x61 && bytes[i + 2] === 0x6D && bytes[i + 3] === 0x6D) { // 'camm'
-                        cammFound = true;
-                        break;
-                    }
-                }
-                if (!cammFound) return [];
-
-                // Parse moov -> trak -> mdia -> minf -> stbl boxes to find the track containing 'camm'
                 function findBoxes(start, end) {
                     const list = [];
                     let pos = start;
@@ -1351,8 +1389,15 @@
                     if (!mdia) continue;
                     const mdiaChildren = findBoxes(mdia.dataStart, mdia.end);
                     const mdhd = mdiaChildren.find(b => b.type === 'mdhd');
+                    const hdlr = mdiaChildren.find(b => b.type === 'hdlr');
                     const minf = mdiaChildren.find(b => b.type === 'minf');
                     if (!minf) continue;
+
+                    // Skip pure video/audio tracks
+                    if (hdlr && hdlr.dataStart + 12 <= hdlr.end) {
+                        const handlerType = decoder.decode(bytes.subarray(hdlr.dataStart + 8, hdlr.dataStart + 12));
+                        if (handlerType === 'vide' || handlerType === 'soun') continue;
+                    }
 
                     let timescale = 1000;
                     if (mdhd && mdhd.dataStart + 20 <= mdhd.end) {
@@ -1366,13 +1411,6 @@
                     const stbl = findBoxes(minf.dataStart, minf.end).find(b => b.type === 'stbl');
                     if (!stbl) continue;
                     const stblBoxes = findBoxes(stbl.dataStart, stbl.end);
-                    const stsd = stblBoxes.find(b => b.type === 'stsd');
-                    if (!stsd) continue;
-
-                    const stsdText = decoder.decode(bytes.subarray(stsd.dataStart, stsd.end));
-                    if (!stsdText.includes('camm')) continue;
-
-                    // Extract stsz (sample sizes), stco/co64 (chunk offsets), stsc (sample-to-chunk), stts (durations)
                     const stsz = stblBoxes.find(b => b.type === 'stsz');
                     const stco = stblBoxes.find(b => b.type === 'stco');
                     const co64 = stblBoxes.find(b => b.type === 'co64');
@@ -1382,6 +1420,8 @@
 
                     const defaultSampleSize = view.getUint32(stsz.dataStart + 4, false);
                     const sampleCount = view.getUint32(stsz.dataStart + 8, false);
+                    if (sampleCount === 0 || sampleCount > 500000) continue;
+
                     const sampleSizes = new Array(sampleCount);
                     for (let i = 0; i < sampleCount; i++) {
                         sampleSizes[i] = defaultSampleSize > 0
@@ -1443,7 +1483,7 @@
                         for (let s = 0; s < spc && sampleIdx < sampleCount; s++) {
                             const sSize = sampleSizes[sampleIdx];
                             const dur = sampleDurations[sampleIdx] || timescale;
-                            if (filePos + sSize <= len && sSize >= 26) {
+                            if (filePos + sSize <= len && sSize >= 22) {
                                 const tsMs = (dtsTicks / timescale) * 1000;
                                 const pt = decodeCammSamplePayload(view, filePos, sSize, tsMs);
                                 if (pt) extracted.push(pt);
@@ -1464,11 +1504,140 @@
             return [];
         }
 
+        function scanEmbeddedNmeaAndGpmfAndIsoCoords(arrayBuffer) {
+            const bytes = new Uint8Array(arrayBuffer);
+            const view = new DataView(arrayBuffer);
+            const len = bytes.byteLength;
+
+            // A. Scan for GoPro GPMF 'GPS5' (0x47 0x50 0x53 0x35) or 'GPS9' (0x47 0x50 0x53 0x39)
+            const gpmfPoints = [];
+            for (let i = 0; i < len - 28; i++) {
+                const isGps5 = bytes[i] === 0x47 && bytes[i + 1] === 0x50 && bytes[i + 2] === 0x53 && bytes[i + 3] === 0x35;
+                const isGps9 = bytes[i] === 0x47 && bytes[i + 1] === 0x50 && bytes[i + 2] === 0x53 && bytes[i + 3] === 0x39;
+                if ((isGps5 || isGps9) && bytes[i + 4] === 0x6C) { // type 'l' (32-bit signed int)
+                    const structSize = bytes[i + 5];
+                    const repeat = view.getUint16(i + 6, false);
+                    const minSize = isGps9 ? 32 : 20;
+                    if (structSize >= minSize && repeat > 0 && repeat < 5000 && i + 8 + structSize * repeat <= len) {
+                        for (let r = 0; r < repeat; r++) {
+                            const recOff = i + 8 + r * structSize;
+                            const lat = view.getInt32(recOff + 0, false) / 1e7;
+                            const lng = view.getInt32(recOff + 4, false) / 1e7;
+                            const ele = view.getInt32(recOff + 8, false) / 1000;
+                            const speed = view.getInt32(recOff + 12, false) / 1000;
+                            if (isValidGpsCoord(lat, lng)) {
+                                gpmfPoints.push({
+                                    lat,
+                                    lng,
+                                    ele: Number.isFinite(ele) ? ele : 0,
+                                    speed: Number.isFinite(speed) ? speed : 0,
+                                    heading: 0,
+                                    timestampOffsetMs: gpmfPoints.length * 100
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if (gpmfPoints.length > 0) return gpmfPoints;
+
+            // B. Scan for embedded NMEA sentences ($GPRMC / $GNRMC / $GPGGA / $GNGGA)
+            const nmeaPoints = [];
+            for (let i = 0; i < len - 35; i++) {
+                if (bytes[i] === 0x24 && bytes[i + 1] === 0x47 && (bytes[i + 2] === 0x50 || bytes[i + 2] === 0x4E)) { // '$GP' or '$GN'
+                    const tag = String.fromCharCode(bytes[i + 3], bytes[i + 4], bytes[i + 5]);
+                    if (tag === 'RMC' || tag === 'GGA') {
+                        let end = i + 6;
+                        while (end < len && end - i < 120 && bytes[end] !== 0x0D && bytes[end] !== 0x0A && bytes[end] >= 0x20) {
+                            end++;
+                        }
+                        const line = String.fromCharCode(...bytes.subarray(i, end));
+                        const parts = line.split(',');
+                        let rawLat = '', latDir = '', rawLng = '', lngDir = '', speedKnots = 0, ele = 0;
+                        if (tag === 'RMC' && parts.length >= 8 && parts[2] === 'A') {
+                            rawLat = parts[3]; latDir = parts[4];
+                            rawLng = parts[5]; lngDir = parts[6];
+                            speedKnots = parseFloat(parts[7]) || 0;
+                        } else if (tag === 'GGA' && parts.length >= 10 && parseInt(parts[6], 10) > 0) {
+                            rawLat = parts[2]; latDir = parts[3];
+                            rawLng = parts[4]; lngDir = parts[5];
+                            ele = parseFloat(parts[9]) || 0;
+                        }
+                        if (rawLat && rawLng) {
+                            const latDeg = Math.floor(parseFloat(rawLat) / 100);
+                            const latMin = parseFloat(rawLat) - latDeg * 100;
+                            let lat = latDeg + latMin / 60;
+                            if (latDir === 'S') lat = -lat;
+
+                            const lngDeg = Math.floor(parseFloat(rawLng) / 100);
+                            const lngMin = parseFloat(rawLng) - lngDeg * 100;
+                            let lng = lngDeg + lngMin / 60;
+                            if (lngDir === 'W') lng = -lng;
+
+                            if (isValidGpsCoord(lat, lng)) {
+                                nmeaPoints.push({
+                                    lat,
+                                    lng,
+                                    ele,
+                                    speed: speedKnots * 0.514444,
+                                    heading: 0,
+                                    timestampOffsetMs: nmeaPoints.length * 1000
+                                });
+                            }
+                        }
+                        i = end;
+                    }
+                }
+            }
+            if (nmeaPoints.length > 0) return nmeaPoints;
+
+            // C. Scan for ISO 6709 / QuickTime '©xyz' coordinate tags (e.g. +37.3982+140.3885/)
+            const isoPoints = [];
+            for (let i = 0; i < len - 18; i++) {
+                if (bytes[i] === 0xA9 && bytes[i + 1] === 0x78 && bytes[i + 2] === 0x79 && bytes[i + 3] === 0x7A) { // '©xyz'
+                    const sliceLen = Math.min(64, len - (i + 8));
+                    const txt = String.fromCharCode(...bytes.subarray(i + 8, i + 8 + sliceLen));
+                    const m = txt.match(/([+-]\d+\.\d+)([+-]\d+\.\d+)([+-]\d+\.\d+)?/);
+                    if (m) {
+                        const lat = parseFloat(m[1]);
+                        const lng = parseFloat(m[2]);
+                        const ele = m[3] ? parseFloat(m[3]) : 0;
+                        if (isValidGpsCoord(lat, lng)) {
+                            isoPoints.push({ lat, lng, ele, speed: 0, heading: 0, timestampOffsetMs: 0 });
+                        }
+                    }
+                }
+            }
+            return isoPoints;
+        }
+
+        function inspectMp4TrackSummary(arrayBuffer) {
+            try {
+                const view = new DataView(arrayBuffer);
+                const bytes = new Uint8Array(arrayBuffer);
+                const len = arrayBuffer.byteLength;
+                const decoder = new TextDecoder();
+                const foundCodecs = new Set();
+
+                for (let i = 0; i < len - 8; i++) {
+                    if (bytes[i] === 0x73 && bytes[i + 1] === 0x74 && bytes[i + 2] === 0x73 && bytes[i + 3] === 0x64) { // 'stsd'
+                        if (i + 20 <= len) {
+                            const fmt = decoder.decode(bytes.subarray(i + 16, i + 20)).replace(/[^\x20-\x7E]/g, '?');
+                            foundCodecs.add(fmt);
+                        }
+                    }
+                }
+                return foundCodecs.size > 0 ? `検出トラック形式: [${Array.from(foundCodecs).join(', ')}]` : '';
+            } catch (_) {
+                return '';
+            }
+        }
+
         function extractCammSamplesFromMp4Buffer(arrayBuffer) {
-            // 1. Check embedded CAMMJSON trailer (exported by this app)
+            // 1. Check embedded CAMMJSON trailer / moov/udta block (exported by this app)
             const trailerPoints = parseCammTrailerFromArrayBuffer(arrayBuffer);
             if (trailerPoints.length > 0) {
-                return Promise.resolve(trailerPoints);
+                return Promise.resolve({ points: trailerPoints, diagnostic: '' });
             }
 
             // 2. Try MP4Box.js standard meta/camm track demuxing
@@ -1476,12 +1645,23 @@
                 const finishWithFallback = (mp4boxPoints) => {
                     if (mp4boxPoints && mp4boxPoints.length > 0) {
                         mp4boxPoints.sort((a, b) => a.timestampOffsetMs - b.timestampOffsetMs);
-                        resolve(mp4boxPoints);
+                        resolve({ points: mp4boxPoints, diagnostic: '' });
                         return;
                     }
                     // 3. Fallback to direct ISO BMFF stbl/stco/stsz binary box scanner
                     const directPoints = scanRawIsoBmffForCammPackets(arrayBuffer);
-                    resolve(directPoints);
+                    if (directPoints.length > 0) {
+                        resolve({ points: directPoints, diagnostic: '' });
+                        return;
+                    }
+                    // 4. Fallback to GoPro GPMF (GPS5/GPS9), embedded NMEA ($GPRMC/$GPGGA), or QuickTime ©xyz
+                    const altPoints = scanEmbeddedNmeaAndGpmfAndIsoCoords(arrayBuffer);
+                    if (altPoints.length > 0) {
+                        resolve({ points: altPoints, diagnostic: '' });
+                        return;
+                    }
+                    const summary = inspectMp4TrackSummary(arrayBuffer);
+                    resolve({ points: [], diagnostic: summary });
                 };
 
                 if (typeof MP4Box === 'undefined') {
@@ -1526,7 +1706,7 @@
                         if (id !== cammTrackId || !Array.isArray(samples)) return;
                         for (const s of samples) {
                             const data = s.data;
-                            if (data && data.byteLength >= 26) {
+                            if (data && data.byteLength >= 22) {
                                 const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
                                 const dtsTicks = (typeof s.dts === 'number') ? s.dts : accumulatedTicks;
                                 const timestampOffsetMs = (dtsTicks / cammTimescale) * 1000;
@@ -1543,19 +1723,12 @@
                         done();
                     };
 
-                    // Feed buffer in 2MB chunks so large MP4 files with moov at the end are parsed reliably
-                    const chunkSize = 2 * 1024 * 1024;
-                    let offset = 0;
-                    while (offset < arrayBuffer.byteLength) {
-                        const end = Math.min(offset + chunkSize, arrayBuffer.byteLength);
-                        const slice = arrayBuffer.slice(offset, end);
-                        slice.fileStart = offset;
-                        mp4boxfile.appendBuffer(slice);
-                        offset = end;
-                    }
+                    const fullCopy = arrayBuffer.slice(0);
+                    fullCopy.fileStart = 0;
+                    mp4boxfile.appendBuffer(fullCopy);
                     mp4boxfile.flush();
 
-                    setTimeout(done, 400);
+                    setTimeout(done, 450);
                 } catch (err) {
                     console.warn('MP4Box CAMM extraction error:', err);
                     finishWithFallback([]);
@@ -1600,7 +1773,7 @@
             return sum;
         }
 
-        function activateCammPlaybackSession(filename, videoBlob, points) {
+        function activateCammPlaybackSession(filename, videoBlob, points, diagnosticMsg = '') {
             isCammPlaybackActive = true;
             cammPlaybackPoints = normalizeCammTelemetryPoints(points);
             cammKnownDurationSec = cammPlaybackPoints.length > 0
@@ -1685,9 +1858,10 @@
                 }
                 document.getElementById('camm-coord-readout').textContent = 'GPSメタデータなし';
                 document.getElementById('camm-point-index-readout').textContent = 'pt 0 / 0';
+                const extraDiag = diagnosticMsg ? ` (${diagnosticMsg})` : '';
                 showToast(
                     `動画読込完了: ${filename}`,
-                    'この動画にはCAMM GPSメタデータが含まれていませんが、再生バーで映像を操作できます。',
+                    `GPSメタデータを検出できませんでした${extraDiag}。別のツールで使用されているトラック形式をお知らせいただければ対応可能です。`,
                     'warning'
                 );
             }
